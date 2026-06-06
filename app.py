@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-app.py  —  Flask Web Interface for the Huffman Compression Utility
-===================================================================
-Wraps huffman_compress.py and exposes it via a clean REST API + web UI.
+app.py  —  Flask REST API for the Huffman Compression Utility
+=============================================================
+Wraps huffman_compress.py and exposes it as a pure REST API.
+The React/Vite frontend (frontend/) communicates with this server.
 
 Run:
-    python app.py
-Then open:  http://127.0.0.1:5000
+    python app.py          ← starts API on http://127.0.0.1:5000
+    cd frontend && npm run dev  ← starts UI  on http://localhost:3000
 """
 
 import sys
@@ -15,8 +16,25 @@ import time
 import uuid
 import tempfile
 import importlib.util
-from flask import (Flask, render_template, request,
+from flask import (Flask, request,
                    jsonify, send_file, abort)
+from PIL import Image
+try:
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    HAS_AVIF = True
+except (ImportError, AttributeError):
+    HAS_AVIF = False
+
+try:
+    import pymupdf as fitz
+    HAS_PYMUPDF = True
+except ImportError:
+    try:
+        import fitz
+        HAS_PYMUPDF = True
+    except ImportError:
+        HAS_PYMUPDF = False
 
 # ── Load core engine without triggering its __main__ block ──────────────── #
 _ENGINE_PATH = os.path.join(os.path.dirname(__file__), "huffman_compress.py")
@@ -30,6 +48,14 @@ HuffmanDecompressor = _mod.HuffmanDecompressor
 # ── App setup ───────────────────────────────────────────────────────────── #
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024   # 50 MB upload cap
+
+# Allow the Vite dev server (localhost:3000) to call this API
+@app.after_request
+def _add_cors(response):
+    response.headers["Access-Control-Allow-Origin"]  = "*"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    return response
 
 # Temporary working directory (cleaned per-request)
 _WORK_DIR = os.path.join(tempfile.gettempdir(), "huffman_web")
@@ -46,8 +72,18 @@ def _tmp_path(suffix: str) -> str:
 
 @app.route("/")
 def index():
-    """Serve the single-page web UI."""
-    return render_template("index.html")
+    """API health check — the UI is served by the React/Vite dev server."""
+    return jsonify({
+        "service": "Huffman Compression API",
+        "version": "1.0.0",
+        "status":  "ok",
+        "endpoints": {
+            "compress":   "POST /compress",
+            "decompress": "POST /decompress",
+            "download":   "GET  /download/<token>",
+        },
+        "ui": "Run `npm run dev` inside the frontend/ directory to launch the UI.",
+    })
 
 
 @app.route("/compress", methods=["POST"])
@@ -87,6 +123,216 @@ def compress():
                         "error": "The uploaded file is empty. "
                                  "Huffman coding requires at least one byte."}), 422
 
+    format_opt  = request.form.get("format", "huffman").lower()
+    quality_opt = request.form.get("quality", "80")
+
+    if format_opt in ("webp", "avif"):
+        try:
+            quality = int(quality_opt)
+            if not (1 <= quality <= 100):
+                quality = 80
+        except ValueError:
+            quality = 80
+
+        if format_opt == "avif" and not HAS_AVIF:
+            os.remove(src_path)
+            return jsonify({"success": False, "error": "AVIF encoder is not available on this server."}), 400
+
+        target_ext = f".{format_opt}"
+        out_path   = _tmp_path(target_ext)
+
+        t0 = time.perf_counter()
+        try:
+            with Image.open(src_path) as img:
+                # Convert modes like CMYK or Palette to RGBA
+                if img.mode not in ("RGB", "RGBA"):
+                    img_conv = img.convert("RGBA")
+                else:
+                    img_conv = img
+                
+                if format_opt == "webp":
+                    img_conv.save(out_path, format="WEBP", quality=quality)
+                elif format_opt == "avif":
+                    img_conv.save(out_path, format="AVIF", quality=quality)
+            ok = True
+        except Exception as e:
+            ok = False
+            error_msg = str(e)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        os.remove(src_path)
+
+        if not ok:
+            return jsonify({"success": False, "error": f"Image compression failed: {error_msg}"}), 500
+
+        compressed_size = os.path.getsize(out_path)
+        reduction_pct   = round((1.0 - compressed_size / original_size) * 100, 2)
+
+        base_name     = os.path.splitext(uploaded.filename)[0]
+        download_name = f"{base_name}.{format_opt}"
+
+        token = uuid.uuid4().hex
+        _store_token(token, out_path, download_name)
+
+        return jsonify({
+            "success":         True,
+            "original_size":   original_size,
+            "compressed_size": compressed_size,
+            "reduction_pct":   reduction_pct,
+            "elapsed_ms":      elapsed_ms,
+            "download_token":  token,
+            "original_name":   uploaded.filename,
+            "download_name":   download_name,
+            "warning":         None
+        })
+
+    elif format_opt == "pdf_lossy":
+        try:
+            quality = int(quality_opt)
+            if not (1 <= quality <= 100):
+                quality = 80
+        except ValueError:
+            quality = 80
+
+        if not HAS_PYMUPDF:
+            os.remove(src_path)
+            return jsonify({"success": False, "error": "PyMuPDF is not installed on the server. Please run 'pip install pymupdf' to enable lossy PDF compression."}), 400
+
+        target_ext = ".pdf"
+        out_path   = _tmp_path(target_ext)
+
+        t0 = time.perf_counter()
+        try:
+            doc = fitz.open(src_path)
+            # Map quality (10-100) to target DPI (50-300)
+            dpi_target = int(50 + (quality - 10) * 250 / 90)
+            doc.rewrite_images(dpi_target=dpi_target, quality=quality, lossy=True)
+            doc.save(out_path, garbage=4, deflate=True)
+            doc.close()
+            ok = True
+        except Exception as e:
+            ok = False
+            error_msg = str(e)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        os.remove(src_path)
+
+        if not ok:
+            return jsonify({"success": False, "error": f"PDF compression failed: {error_msg}"}), 500
+
+        compressed_size = os.path.getsize(out_path)
+        reduction_pct   = round((1.0 - compressed_size / original_size) * 100, 2)
+
+        base_name     = os.path.splitext(uploaded.filename)[0]
+        download_name = f"{base_name}_compressed.pdf"
+
+        token = uuid.uuid4().hex
+        _store_token(token, out_path, download_name)
+
+        return jsonify({
+            "success":         True,
+            "original_size":   original_size,
+            "compressed_size": compressed_size,
+            "reduction_pct":   reduction_pct,
+            "elapsed_ms":      elapsed_ms,
+            "download_token":  token,
+            "original_name":   uploaded.filename,
+            "download_name":   download_name,
+            "warning":         None
+        })
+
+    elif format_opt == "text_lossy":
+        try:
+            quality = int(quality_opt)
+            if not (1 <= quality <= 100):
+                quality = 80
+        except ValueError:
+            quality = 80
+
+        target_ext = ext_in
+        out_path   = _tmp_path(target_ext)
+
+        t0 = time.perf_counter()
+        try:
+            # Read input text (UTF-8, fallback to Latin-1)
+            try:
+                with open(src_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+            except UnicodeDecodeError:
+                with open(src_path, "r", encoding="latin-1") as f:
+                    text = f.read()
+
+            import re
+            if quality >= 90:
+                # Lite: Trailing whitespace + normalize multiple spaces/tabs to a single space
+                lines = text.splitlines()
+                cleaned_lines = [re.sub(r'[ \t]+', ' ', line).rstrip() for line in lines]
+                text = "\n".join(cleaned_lines)
+            elif quality >= 60:
+                # Standard: lowercase, normalize space, strip punctuation
+                lines = text.splitlines()
+                cleaned_lines = []
+                for line in lines:
+                    line = line.lower()
+                    line = re.sub(r'[ \t]+', ' ', line)
+                    line = re.sub(r'[^a-z0-9\s]', '', line)
+                    cleaned_lines.append(line.rstrip())
+                text = "\n".join(cleaned_lines)
+            else:
+                # Aggressive: lowercase, normalize space, strip punctuation, disemvowel
+                def disemvowel_word(word):
+                    if not word:
+                        return ""
+                    first = word[0]
+                    vowels = set("aeiouAEIOU")
+                    rest = "".join([c for c in word[1:] if c not in vowels])
+                    return first + rest
+
+                lines = text.splitlines()
+                cleaned_lines = []
+                for line in lines:
+                    line = line.lower()
+                    line = re.sub(r'[ \t]+', ' ', line)
+                    line = re.sub(r'[^a-z0-9\s]', '', line)
+                    line = re.sub(r'[a-zA-Z]+', lambda m: disemvowel_word(m.group(0)), line)
+                    cleaned_lines.append(line.rstrip())
+                text = "\n".join(cleaned_lines)
+
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(text)
+            ok = True
+        except Exception as e:
+            ok = False
+            error_msg = str(e)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+        os.remove(src_path)
+
+        if not ok:
+            return jsonify({"success": False, "error": f"Text compression failed: {error_msg}"}), 500
+
+        compressed_size = os.path.getsize(out_path)
+        reduction_pct   = round((1.0 - compressed_size / original_size) * 100, 2)
+
+        base_name     = os.path.splitext(uploaded.filename)[0]
+        download_name = f"{base_name}_lossy{ext_in}"
+
+        token = uuid.uuid4().hex
+        _store_token(token, out_path, download_name)
+
+        return jsonify({
+            "success":         True,
+            "original_size":   original_size,
+            "compressed_size": compressed_size,
+            "reduction_pct":   reduction_pct,
+            "elapsed_ms":      elapsed_ms,
+            "download_token":  token,
+            "original_name":   uploaded.filename,
+            "download_name":   download_name,
+            "warning":         None
+        })
+
+    # Fallback to Huffman
     t0 = time.perf_counter()
     ok = HuffmanCompressor().compress(src_path, bin_path)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -102,7 +348,8 @@ def compress():
 
     # Store the output path keyed by a download token
     token = uuid.uuid4().hex
-    _store_token(token, bin_path, uploaded.filename + ".bin")
+    download_name = uploaded.filename + ".bin"
+    _store_token(token, bin_path, download_name)
 
     return jsonify({
         "success":         True,
@@ -112,6 +359,7 @@ def compress():
         "elapsed_ms":      elapsed_ms,
         "download_token":  token,
         "original_name":   uploaded.filename,
+        "download_name":   download_name,
         "warning": (
             "Negative compression efficiency: the compressed file is larger "
             "than the original. This is expected for very small or highly "

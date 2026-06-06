@@ -10,10 +10,10 @@ const TABS = [
   { id: 'about',      label: '📖 How It Works' },
 ];
 
-const PANEL = {
-  compress:   <CompressPanel   />,
-  decompress: <DecompressPanel />,
-  about:      <AboutPanel      />,
+const PANELS = {
+  compress:   CompressPanel,
+  decompress: DecompressPanel,
+  about:      AboutPanel,
 };
 
 export default function App() {
@@ -52,7 +52,7 @@ export default function App() {
 
       {/* ── Panel ── */}
       <main key={active} className="fade-up">
-        {PANEL[active]}
+        {(() => { const Panel = PANELS[active]; return <Panel />; })()}
       </main>
 
       {/* ── Footer ── */}

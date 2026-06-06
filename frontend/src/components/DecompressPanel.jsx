@@ -20,8 +20,23 @@ export default function DecompressPanel() {
     const fd = new FormData();
     fd.append('file', file);
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60_000);
+
     try {
-      const resp = await fetch('/decompress', { method: 'POST', body: fd });
+      const resp = await fetch('/decompress', {
+        method: 'POST',
+        body:   fd,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        setError(data.error || `Server error ${resp.status}.`);
+        return;
+      }
+
       const data = await resp.json();
       if (!data.success) {
         setError(data.error || 'Decompression failed.');
@@ -30,7 +45,12 @@ export default function DecompressPanel() {
         setResult(data);
       }
     } catch (err) {
-      setError('Network error: ' + err.message);
+      clearTimeout(timer);
+      if (err.name === 'AbortError') {
+        setError('Request timed out. Is the Flask server running on port 5000?');
+      } else {
+        setError('Network error — make sure the Flask API is running. (' + err.message + ')');
+      }
     } finally {
       setLoading(false);
     }
@@ -73,7 +93,7 @@ export default function DecompressPanel() {
           </div>
           <button
             className="dl-btn"
-            onClick={() => window.location.href = '/download/' + tokenRef.current}
+            onClick={() => window.open('/download/' + tokenRef.current, '_blank')}
           >
             ⬇ Download Recovered File
           </button>
